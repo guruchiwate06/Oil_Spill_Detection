@@ -1,0 +1,8 @@
+torch
+numpy
+pillow
+matplotlib
+streamlit
+cdsapi>=0.7.7
+xarray
+netCDF4
