@@ -1,149 +1,93 @@
 """
 evaluate_unet.py
 ----------------
-Quantitative evaluation of the trained U-Net model on the validation split.
-Computes global pixel-level metrics:
-  - Dice Coefficient (F1 Score)
-  - Intersection over Union (IoU / Jaccard Index)
-  - Precision
-  - Recall (Sensitivity)
+Evaluates the trained U-Net on the validation split.
+Metrics: Dice (F1), IoU, Precision, Recall.
 """
 
 import os
 import sys
 import argparse
 
-# Ensure project root is in sys.path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
-
 from src.dataset import get_dataloaders
 from src.unet_model import UNet
 
 
-def evaluate_unet(checkpoint_path: str, data_root: str, batch_size: int = 16, threshold: float = 0.5, max_batches: int = None):
-    """
-    Loads saved U-Net checkpoint and calculates global segmentation metrics on the validation split.
-    """
+def evaluate_unet(checkpoint_path: str, data_root: str, batch_size: int = 16, threshold: float = 0.5):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device for U-Net evaluation: {device}")
+    print(f"Device: {device}")
 
     if not os.path.exists(checkpoint_path):
-        raise FileNotFoundError(f"Checkpoint file not found at: {checkpoint_path}")
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
-    # Initialize U-Net and restore weights
     model = UNet(in_channels=1, out_channels=1).to(device)
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
 
     if "model_state_dict" in checkpoint:
         model.load_state_dict(checkpoint["model_state_dict"])
-        saved_epoch = checkpoint.get("epoch", "N/A")
-        saved_val_loss = checkpoint.get("val_loss", "N/A")
-        print(f"Loaded U-Net checkpoint from Epoch {saved_epoch} (Checkpoint Val Loss: {saved_val_loss:.4f})")
+        print(f"Loaded checkpoint from Epoch {checkpoint.get('epoch', 'N/A')} "
+              f"(val_loss={checkpoint.get('val_loss', 0):.4f})")
     else:
         model.load_state_dict(checkpoint)
-        print("Loaded raw U-Net model state dictionary.")
 
     model.eval()
 
-    # Load validation data
     _, val_loader = get_dataloaders(data_root, batch_size=batch_size)
-    total_samples = len(val_loader.dataset)
-    print(f"Loaded validation split with {total_samples} samples.")
+    print(f"Validation samples: {len(val_loader.dataset)}\n")
 
-    total_tp = 0
-    total_fp = 0
-    total_fn = 0
-    total_tn = 0
-    evaluated_images = 0
-
-    print("\nRunning U-Net evaluation on validation split...")
+    tp = fp = fn = tn = evaluated = 0
 
     with torch.no_grad():
-        for batch_idx, (images, masks) in enumerate(val_loader):
-            if max_batches is not None and batch_idx >= max_batches:
-                break
+        for i, (images, masks) in enumerate(val_loader):
+            images, masks = images.to(device), masks.to(device)
+            preds = (torch.sigmoid(model(images)) >= threshold).float()
 
-            images = images.to(device)
-            masks = masks.to(device)
+            tp += torch.sum((preds == 1) & (masks == 1)).item()
+            fp += torch.sum((preds == 1) & (masks == 0)).item()
+            fn += torch.sum((preds == 0) & (masks == 1)).item()
+            tn += torch.sum((preds == 0) & (masks == 0)).item()
+            evaluated += images.size(0)
 
-            logits = model(images)
-            probs = torch.sigmoid(logits)
-            preds = (probs >= threshold).float()
+            if (i + 1) % 25 == 0 or (i + 1) == len(val_loader):
+                print(f"  Batch [{i+1}/{len(val_loader)}] ({evaluated} images)")
 
-            tp = torch.sum((preds == 1.0) & (masks == 1.0)).item()
-            fp = torch.sum((preds == 1.0) & (masks == 0.0)).item()
-            fn = torch.sum((preds == 0.0) & (masks == 1.0)).item()
-            tn = torch.sum((preds == 0.0) & (masks == 0.0)).item()
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    recall    = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    iou       = tp / (tp + fp + fn) if (tp + fp + fn) > 0 else 0.0
+    dice      = (2 * tp) / (2 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else 0.0
 
-            total_tp += tp
-            total_fp += fp
-            total_fn += fn
-            total_tn += tn
-            evaluated_images += images.size(0)
+    print(f"\n{'='*50}")
+    print(f"  U-NET VALIDATION METRICS")
+    print(f"{'='*50}")
+    print(f"Evaluated Images : {evaluated} / {len(val_loader.dataset)}")
+    print(f"Threshold        : {threshold}")
+    print(f"{'-'*50}")
+    print(f"TP: {int(tp):,}  FP: {int(fp):,}  FN: {int(fn):,}  TN: {int(tn):,}")
+    print(f"{'-'*50}")
+    print(f"Precision : {precision:.4f} ({precision*100:.2f}%)")
+    print(f"Recall    : {recall:.4f} ({recall*100:.2f}%)")
+    print(f"IoU       : {iou:.4f} ({iou*100:.2f}%)")
+    print(f"Dice (F1) : {dice:.4f} ({dice*100:.2f}%)")
+    print(f"{'='*50}\n")
 
-            total_b = max_batches if max_batches is not None else len(val_loader)
-            if (batch_idx + 1) % 25 == 0 or (batch_idx + 1) == total_b:
-                print(f"  --> Progress: Batch [{batch_idx + 1:3d}/{total_b:3d}] ({evaluated_images:4d} images evaluated)")
-
-    precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0.0
-    recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0.0
-    iou = total_tp / (total_tp + total_fp + total_fn) if (total_tp + total_fp + total_fn) > 0 else 0.0
-    dice = (2.0 * total_tp) / (2.0 * total_tp + total_fp + total_fn) if (2.0 * total_tp + total_fp + total_fn) > 0 else 0.0
-
-    print("\n" + "=" * 50)
-    print("   U-NET VALIDATION METRICS REPORT (NOT TEST SET)")
-    print("=" * 50)
-    print(f"Model Architecture      : U-Net (7.76M parameters)")
-    print(f"Evaluated Images        : {evaluated_images} / {total_samples}")
-    print(f"Decision Threshold      : {threshold}")
-    print("-" * 50)
-    print(f"True Positives (TP)     : {int(total_tp):,}")
-    print(f"False Positives (FP)    : {int(total_fp):,}")
-    print(f"False Negatives (FN)    : {int(total_fn):,}")
-    print(f"True Negatives (TN)     : {int(total_tn):,}")
-    print("-" * 50)
-    print(f"Precision               : {precision:.4f} ({precision * 100:.2f}%)")
-    print(f"Recall (Sensitivity)    : {recall:.4f} ({recall * 100:.2f}%)")
-    print(f"IoU (Jaccard Index)     : {iou:.4f} ({iou * 100:.2f}%)")
-    print(f"Dice Coefficient (F1)   : {dice:.4f} ({dice * 100:.2f}%)")
-    print("=" * 50)
-    print("Note: These results represent validation performance because the")
-    print("checkpoint was selected based on validation loss.")
-    print("=" * 50 + "\n")
-
-    return {
-        "evaluated_images": evaluated_images,
-        "precision": precision,
-        "recall": recall,
-        "iou": iou,
-        "dice": dice,
-        "tp": total_tp,
-        "fp": total_fp,
-        "fn": total_fn,
-        "tn": total_tn
-    }
+    return {"evaluated_images": evaluated, "precision": precision,
+            "recall": recall, "iou": iou, "dice": dice,
+            "tp": tp, "fp": fp, "fn": fn, "tn": tn}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Evaluate U-Net Oil Spill Segmentation Model")
-    parser.add_argument("--checkpoint", type=str, default="outputs/checkpoints/unet/best_unet.pth", help="Path to U-Net checkpoint")
-    parser.add_argument("--data_root", type=str, default="data", help="Path to data directory")
-    parser.add_argument("--batch_size", type=int, default=16, help="Mini-batch size")
-    parser.add_argument("--threshold", type=float, default=0.5, help="Probability threshold for positive class")
-    parser.add_argument("--max_batches", type=int, default=None, help="Optional limit on batches to evaluate")
-
+    parser.add_argument("--checkpoint", type=str, default="outputs/checkpoints/unet/best_unet.pth")
+    parser.add_argument("--data_root",  type=str, default="data")
+    parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--threshold",  type=float, default=0.5)
     args = parser.parse_args()
 
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cp_path = os.path.join(base_dir, args.checkpoint) if not os.path.isabs(args.checkpoint) else args.checkpoint
-    d_root = os.path.join(base_dir, args.data_root) if not os.path.isabs(args.data_root) else args.data_root
+    d_root  = os.path.join(base_dir, args.data_root)  if not os.path.isabs(args.data_root)  else args.data_root
 
-    evaluate_unet(
-        checkpoint_path=cp_path,
-        data_root=d_root,
-        batch_size=args.batch_size,
-        threshold=args.threshold,
-        max_batches=args.max_batches
-    )
+    evaluate_unet(cp_path, d_root, args.batch_size, args.threshold)
