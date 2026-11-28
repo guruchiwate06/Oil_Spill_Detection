@@ -23,6 +23,8 @@ DEVICE = torch.device("cpu")
 ERA5_MIN_DATE = datetime.date(1940, 1, 1)
 ERA5_DATASET = "reanalysis-era5-single-levels"
 ERA5_GRID_RESOLUTION_DEG = 0.25
+STANDARD_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+GEOTIFF_EXTENSIONS = {".tif", ".tiff"}
 
 st.set_page_config(
     page_title="SAR Oil Spill Segmentation | U-Net",
@@ -148,6 +150,182 @@ def mask_to_png_bytes(pred_mask: np.ndarray) -> bytes:
     buf = io.BytesIO()
     Image.fromarray((pred_mask * 255).astype(np.uint8), mode="L").save(buf, format="PNG")
     return buf.getvalue()
+
+
+def parse_acquisition_datetime(
+    tags: dict[str, str],
+) -> tuple[datetime.date | None, datetime.time | None, str | None]:
+    """
+    Extract acquisition date and optional time from GeoTIFF/GDAL metadata tags
+    only if explicitly present and parseable.
+    """
+    candidate_keys = [
+        "ACQUISITIONDATETIME",
+        "ACQUISITION_DATE",
+        "SENSING_TIME",
+        "PRODUCT_START_TIME",
+        "START_TIME",
+        "TIME_START",
+        "DATE_ACQUIRED",
+        "IMAGING_DATE",
+        "TIFFTAG_DATETIME",
+        "DATETIME",
+        "DATE",
+    ]
+    lower_tags = {str(k).upper(): str(v).strip() for k, v in tags.items() if v}
+
+    for key in candidate_keys:
+        raw = lower_tags.get(key)
+        if not raw:
+            continue
+
+        cleaned = raw.rstrip("Z").strip()
+        # Try full datetime formats
+        for fmt in (
+            "%Y-%m-%dT%H:%M:%S.%f",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%d %H:%M:%S.%f",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y:%m:%d %H:%M:%S",
+            "%Y/%m/%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M",
+            "%Y-%m-%d %H:%M",
+        ):
+            try:
+                dt = datetime.datetime.strptime(cleaned.split("+")[0], fmt)
+                return dt.date(), dt.time(), f"{key}={raw}"
+            except ValueError:
+                pass
+
+        # Try date-only formats
+        for fmt in ("%Y-%m-%d", "%Y:%m:%d", "%Y/%m/%d", "%Y%m%d"):
+            try:
+                dt = datetime.datetime.strptime(cleaned[:10], fmt)
+                return dt.date(), None, f"{key}={raw}"
+            except ValueError:
+                pass
+
+    return None, None, None
+
+
+def _band_to_uint8_gray(band: np.ndarray, nodata: float | None) -> np.ndarray:
+    """Convert a 2D numeric raster band into a uint8 grayscale array for display & U-Net input."""
+    arr = band.astype(np.float32)
+    valid_mask = np.isfinite(arr)
+    if nodata is not None and np.isfinite(nodata):
+        valid_mask &= arr != float(nodata)
+
+    if not np.any(valid_mask):
+        raise ValueError("GeoTIFF raster contains no valid finite pixel values.")
+
+    if band.dtype == np.uint8 and np.all(valid_mask):
+        return band
+
+    vals = arr[valid_mask]
+    vmin, vmax = float(np.min(vals)), float(np.max(vals))
+    scaled = np.zeros_like(arr, dtype=np.float32)
+    if vmax > vmin:
+        scaled[valid_mask] = (vals - vmin) / (vmax - vmin) * 255.0
+    return np.clip(scaled, 0, 255).astype(np.uint8)
+
+
+def load_geotiff(file_bytes: bytes) -> tuple[Image.Image, dict]:
+    """
+    Read a GeoTIFF (.tif/.tiff) via Rasterio, preserving original geospatial metadata
+    separately from the grayscale image passed to U-Net preprocessing.
+    """
+    import rasterio
+    from rasterio.errors import RasterioError
+    from rasterio.io import MemoryFile
+    from rasterio.warp import transform_bounds
+
+    try:
+        with MemoryFile(file_bytes) as memfile:
+            with memfile.open() as src:
+                if src.count < 1 or src.width < 1 or src.height < 1:
+                    raise ValueError("GeoTIFF has invalid dimensions or zero bands.")
+
+                # Preserve original geospatial metadata
+                crs_str = str(src.crs) if src.crs is not None else None
+                bounds = src.bounds
+                res = src.res
+                transform = src.transform
+
+                merged_tags = {}
+                merged_tags.update(src.tags() or {})
+                merged_tags.update(src.tags(1) or {})
+                acq_date, acq_time, dt_source = parse_acquisition_datetime(merged_tags)
+
+                geo_available = False
+                geo_status = "No coordinate reference system (CRS) found; geographic location cannot be determined automatically."
+                wgs84_bounds = None
+                center_lat = None
+                center_lon = None
+
+                if src.crs is not None:
+                    try:
+                        lon_min, lat_min, lon_max, lat_max = transform_bounds(
+                            src.crs, "EPSG:4326", bounds.left, bounds.bottom, bounds.right, bounds.top
+                        )
+                        if (
+                            np.all(np.isfinite([lon_min, lat_min, lon_max, lat_max]))
+                            and -90.0 <= lat_min <= 90.0
+                            and -90.0 <= lat_max <= 90.0
+                            and -180.0 <= lon_min <= 180.0
+                            and -180.0 <= lon_max <= 180.0
+                        ):
+                            wgs84_bounds = (lon_min, lat_min, lon_max, lat_max)
+                            center_lat = (lat_min + lat_max) / 2.0
+                            center_lon = (lon_min + lon_max) / 2.0
+                            geo_available = True
+                            geo_status = "Derived from GeoTIFF CRS and bounds (EPSG:4326)."
+                        else:
+                            geo_status = "Transformed bounds are outside valid latitude/longitude ranges."
+                    except Exception as exc:
+                        geo_status = f"Could not transform bounds to WGS84 (EPSG:4326): {exc}"
+
+                # Build grayscale PIL image from raster data
+                if src.count >= 3 and src.dtypes[0] == "uint8":
+                    rgb = np.stack([src.read(1), src.read(2), src.read(3)], axis=-1)
+                    display_pil = Image.fromarray(rgb, mode="RGB").convert("L")
+                else:
+                    gray_u8 = _band_to_uint8_gray(src.read(1), src.nodata)
+                    display_pil = Image.fromarray(gray_u8, mode="L")
+
+                geo_meta = {
+                    "is_geotiff": True,
+                    "width": src.width,
+                    "height": src.height,
+                    "bands": src.count,
+                    "dtype": str(src.dtypes[0]),
+                    "crs": crs_str,
+                    "res": res,
+                    "transform": transform,
+                    "native_bounds": (bounds.left, bounds.bottom, bounds.right, bounds.top),
+                    "wgs84_bounds": wgs84_bounds,
+                    "center_lat": center_lat,
+                    "center_lon": center_lon,
+                    "geo_available": geo_available,
+                    "geo_status": geo_status,
+                    "acq_date": acq_date,
+                    "acq_time": acq_time,
+                    "dt_source": dt_source,
+                }
+                return display_pil, geo_meta
+    except RasterioError as exc:
+        raise ValueError(f"Invalid or unreadable GeoTIFF file: {exc}") from exc
+
+
+def load_uploaded_image(uploaded_file) -> tuple[Image.Image, dict | None]:
+    """Load PNG/JPG/JPEG via PIL or GeoTIFF (.tif/.tiff) via Rasterio."""
+    ext = os.path.splitext(uploaded_file.name)[1].lower()
+    if ext in GEOTIFF_EXTENSIONS:
+        return load_geotiff(uploaded_file.getvalue())
+    if ext in STANDARD_IMAGE_EXTENSIONS:
+        pil_img = Image.open(uploaded_file)
+        pil_img.load()
+        return pil_img, None
+    raise ValueError(f"Unsupported file format '{ext}'. Upload PNG, JPG, JPEG, TIF, or TIFF.")
 
 
 def validate_coordinates(latitude: float | None, longitude: float | None) -> tuple[bool, str | None]:
@@ -438,21 +616,20 @@ def main():
 
     # File uploader
     uploaded_file = st.file_uploader(
-        "Upload a SAR image patch (PNG, JPG, or JPEG)",
-        type=["png", "jpg", "jpeg"],
+        "Upload a SAR image (PNG, JPG, JPEG, TIF, or TIFF)",
+        type=["png", "jpg", "jpeg", "tif", "tiff"],
     )
 
     if uploaded_file is None:
         render_overview()
-        st.info("Upload a SAR image above (e.g., from `data/images/val/`) to inspect U-Net segmentation results.")
+        st.info("Upload a SAR image above (e.g., from `data/images/val/` or a GeoTIFF `.tif`) to inspect U-Net segmentation results.")
         return
 
     # Open & validate uploaded image
     try:
-        original_pil = Image.open(uploaded_file)
-        original_pil.load()
-    except (UnidentifiedImageError, OSError, Exception) as e:
-        st.error(f"Invalid image file. Please upload a valid PNG, JPG, or JPEG image. ({e})")
+        original_pil, geo_meta = load_uploaded_image(uploaded_file)
+    except (UnidentifiedImageError, OSError, ValueError, Exception) as e:
+        st.error(f"Could not load uploaded image: {e}")
         return
 
     orig_w, orig_h = original_pil.size
@@ -475,23 +652,72 @@ def main():
     m3.metric("Output Mask Size", f"{pred_mask.shape[1]} × {pred_mask.shape[0]}")
     m4.metric("CPU Inference Time", f"{elapsed_ms:.1f} ms")
 
-    # User-provided geospatial metadata display & validation
-    coords_valid, coord_err = validate_coordinates(latitude, longitude)
+    # Resolve effective metadata: GeoTIFF extracted values (if valid) with manual override support
+    effective_lat = latitude
+    effective_lon = longitude
+    loc_source = "User-provided (not verified from image)"
+
+    if geo_meta is not None and geo_meta["geo_available"] and latitude is None and longitude is None:
+        effective_lat = geo_meta["center_lat"]
+        effective_lon = geo_meta["center_lon"]
+        loc_source = "Extracted from GeoTIFF (center of bounds)"
+
+    effective_date = acq_date
+    effective_time = acq_time
+    dt_label = "User-provided"
+    if geo_meta is not None:
+        if acq_date is None and geo_meta["acq_date"] is not None:
+            effective_date = geo_meta["acq_date"]
+            effective_time = geo_meta["acq_time"] if acq_time is None else acq_time
+            dt_label = f"Extracted from GeoTIFF ({geo_meta['dt_source']})"
+        elif acq_date is None and geo_meta["acq_date"] is None:
+            dt_label = "Not available in image metadata"
+
+    # Display GeoTIFF metadata panel if a GeoTIFF was uploaded
+    if geo_meta is not None:
+        with st.expander("Georeferenced Image Metadata (Original GeoTIFF)", expanded=True):
+            g1, g2, g3, g4 = st.columns(4)
+            g1.metric("Original Dimensions", f"{geo_meta['width']} × {geo_meta['height']}")
+            g2.metric("CRS", geo_meta["crs"] if geo_meta["crs"] else "Missing")
+            g3.metric("Pixel Resolution", f"{geo_meta['res'][0]:.6g} × {geo_meta['res'][1]:.6g}")
+            g4.metric("Bands / Dtype", f"{geo_meta['bands']} / {geo_meta['dtype']}")
+
+            if geo_meta["geo_available"]:
+                lon_min, lat_min, lon_max, lat_max = geo_meta["wgs84_bounds"]
+                st.markdown(
+                    f"- **Geographic Bounds (EPSG:4326):** `Lat [{lat_min:.6f}°, {lat_max:.6f}°]`, "
+                    f"`Lon [{lon_min:.6f}°, {lon_max:.6f}°]`\n"
+                    f"- **Derived Center Coordinates:** `Lat {geo_meta['center_lat']:.6f}°`, `Lon {geo_meta['center_lon']:.6f}°`\n"
+                    f"- **Native CRS Bounds:** `{tuple(round(v, 4) for v in geo_meta['native_bounds'])}`"
+                )
+            else:
+                st.warning(geo_meta["geo_status"])
+
+            if geo_meta["acq_date"] is not None:
+                t_txt = geo_meta["acq_time"].strftime("%H:%M:%S") if geo_meta["acq_time"] else "Time not in tag"
+                st.markdown(f"- **Extracted Acquisition Date/Time:** `{geo_meta['acq_date'].isoformat()}` `{t_txt}` (`{geo_meta['dt_source']}`)")
+            else:
+                st.markdown("- **Extracted Acquisition Date/Time:** `Not available in image metadata` (enter manually in the sidebar if known)")
+
+    # Effective metadata summary & validation
+    coords_valid, coord_err = validate_coordinates(effective_lat, effective_lon)
     if not coords_valid:
         st.error(coord_err)
 
     loc_str = (
-        f"{latitude:.6f}°, {longitude:.6f}°"
-        if coords_valid and latitude is not None and longitude is not None
+        f"{effective_lat:.6f}°, {effective_lon:.6f}°"
+        if coords_valid and effective_lat is not None and effective_lon is not None
         else ("Invalid" if not coords_valid else "Not provided")
     )
-    date_str = acq_date.isoformat() if acq_date is not None else "Not provided"
-    time_str = acq_time.strftime("%H:%M:%S") if acq_time is not None else "Not provided"
+    date_str = effective_date.isoformat() if effective_date is not None else (
+        "Not available in image metadata" if geo_meta is not None else "Not provided"
+    )
+    time_str = effective_time.strftime("%H:%M:%S") if effective_time is not None else "Not provided"
 
     st.info(
-        f"**User-Provided Metadata (Not verified from image):** "
+        f"**Active Metadata ({loc_source}):** "
         f"**Location:** `{loc_str}` • "
-        f"**Acquisition Date:** `{date_str}` • "
+        f"**Acquisition Date:** `{date_str}` ({dt_label}) • "
         f"**Acquisition Time:** `{time_str}`"
     )
 
@@ -548,7 +774,7 @@ def main():
         mime="image/png",
     )
 
-    render_weather_section(latitude, longitude, acq_date, acq_time)
+    render_weather_section(effective_lat, effective_lon, effective_date, effective_time)
 
     st.warning(
         "Disclaimer: Segmentation outputs are model predictions from the trained U-Net and do not "
